@@ -1,0 +1,43 @@
+name: Uptime check
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"   # every 30 minutes (GitHub may start scheduled runs some minutes late)
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["scripts/**", ".github/workflows/**"]
+
+permissions:
+  contents: write   # only for the weekly keepalive commit below
+
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      # A failure here fails the run, and GitHub emails the repository owner.
+      - name: Check sites
+        run: python3 -I scripts/check.py
+
+      # GitHub disables scheduled workflows in a public repo after 60 days without repository activity.
+      # Commit a timestamp at most once a week so the schedule keeps running.
+      - name: Weekly keepalive
+        if: success() && github.event_name == 'schedule'
+        run: |
+          last=$(cat keepalive.txt 2>/dev/null || echo 1970-01-01T00:00:00Z)
+          age=$(( $(date -u +%s) - $(date -u -d "$last" +%s) ))
+          if [ "$age" -gt 518400 ]; then
+            date -u +%Y-%m-%dT%H:%M:%SZ > keepalive.txt
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add keepalive.txt
+            git commit -m "chore: weekly keepalive"
+            git push
+          fi

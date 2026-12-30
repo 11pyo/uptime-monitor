@@ -1,6 +1,7 @@
 """Uptime and health checks for the operator's public sites.
 
-Runs on GitHub Actions every 30 minutes. Any failed check makes the job fail, and GitHub then
+Runs on GitHub Actions: `check.py` (everything) every 30 minutes, `check.py quick` (RentMate only) every 5 minutes.
+These are requested times - GitHub starts scheduled runs late and skips many of them. Any failed check makes the job fail, and GitHub then
 emails the repository owner. Standard library only - nothing to install, nothing to keep updated.
 
 Checks
@@ -9,6 +10,7 @@ Checks
     - Google and Kakao login are both configured on the server (keys present)
     - robots.txt answers 200
     - TLS certificate is valid for at least 14 more days (Caddy renews automatically; this catches a stuck renewal)
+    - the nightly backup succeeded within the last 26 hours and the latest run did not fail (full check only)
   Market brief (https://market-brief-4ns.pages.dev)
     - home page and data/latest.json answer 200
     - the latest briefing is at most 4 days old (briefings run Tue-Sat KST, so Sat -> Tue is 3 days)
@@ -30,6 +32,7 @@ MAX_BYTES = 3_000_000          # [SECURE] Read cap - a broken or hostile respons
 RETRY_DELAY = 20               # one retry after a pause, so a single network blip does not send an alert
 CERT_MIN_DAYS = 14
 BRIEF_MAX_AGE_DAYS = 4
+BACKUP_MAX_AGE_HOURS = 26      # nightly at 03:30 KST plus some slack
 KST = dt.timezone(dt.timedelta(hours=9))
 UA = "Mozilla/5.0 (compatible; uptime-monitor/1.0; +https://github.com/11pyo/uptime-monitor)"
 
@@ -97,6 +100,29 @@ def check_rentmate() -> list[tuple[str, bool, str]]:
     return results
 
 
+def judge_backup(body: bytes, now: float) -> tuple[bool, str]:
+    """Reads {"last_success": epoch, "last_run_ok": bool} published by the server after every backup run."""
+    try:
+        data = json.loads(body)
+        last, run_ok = data["last_success"], data["last_run_ok"]
+        if type(last) is not int or type(run_ok) is not bool:
+            return False, "backup status has unexpected values"
+    except (ValueError, KeyError, TypeError):
+        return False, "backup status is not the expected JSON"
+    hours = (now - last) / 3600
+    if last <= 0 or hours < -1:
+        return False, "no valid time of a good backup"
+    if not run_ok:
+        return False, f"latest backup run FAILED, last good one {hours:.0f} hours ago"
+    return hours <= BACKUP_MAX_AGE_HOURS, f"last good backup {hours:.0f} hours ago"
+
+
+def check_backup() -> list[tuple[str, bool, str]]:
+    status, body = fetch(RENTMATE + "/backup-status.json")
+    ok, detail = judge_backup(body, time.time()) if status == 200 else (False, f"HTTP {status}")
+    return [("RentMate backup", ok, detail)]
+
+
 def check_brief() -> list[tuple[str, bool, str]]:
     results = []
     status, _ = fetch(BRIEF + "/")
@@ -117,7 +143,9 @@ def check_brief() -> list[tuple[str, bool, str]]:
 
 
 def main() -> int:
-    results = check_rentmate() + check_brief()
+    # [SECURE] The argument only selects one of two fixed check lists (Category 1)
+    quick = sys.argv[1:] == ["quick"]
+    results = check_rentmate() if quick else check_rentmate() + check_backup() + check_brief()
     lines = ["| check | result | detail |", "|---|---|---|"]
     for name, ok, detail in results:
         lines.append(f"| {name} | {'OK' if ok else 'FAIL'} | {detail} |")
@@ -149,5 +177,5 @@ if __name__ == "__main__":
 #   - Exception handling: network/parse errors reported per check, never silently ignored
 #   - Information exposure: no secrets used; output shows only status codes and dates
 # Not Applied:
-#   - [WARN] Rate limiting: not needed, 8 requests every 30 minutes
+#   - [WARN] Rate limiting: not needed, 3 small requests every 5 minutes at most plus 6 every 30 minutes
 # --------------------------------------------------
